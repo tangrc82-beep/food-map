@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#E74C3C">
+  <title>我的美食地图</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="style.css">
+  <link rel="apple-touch-icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍜</text></svg>">
+</head>
+<body>
+  <div id="app">
+    <!-- 初次进入引导（无高德 key 时显示） -->
+    <div v-if="!amapKey" class="onboarding">
+      <div class="onboarding-card">
+        <h1>🍜 我的美食地图</h1>
+        <p class="onboarding-tip">首次使用需要配置高德地图 Key（免费 5 分钟搞定）：</p>
+        <ol class="onboarding-steps">
+          <li>访问 <a href="https://console.amap.com/dev/key/app" target="_blank">高德开放平台</a> 并登录</li>
+          <li>点「应用管理 → 我的应用 → 创建新应用」</li>
+          <li>添加 Key：服务平台选 <b>Web 端 (JS API)</b></li>
+          <li>把生成的 Key 粘贴到下面</li>
+        </ol>
+        <input v-model="keyInput" type="text" placeholder="把高德 JS API Key 粘贴这里" class="onboarding-input">
+        <input v-model="securityInput" type="text" placeholder="安全密钥 jscode (2021 年 12 月后新 key 必填)" class="onboarding-input">
+        <button @click="saveKey" :disabled="!keyInput" class="btn-primary">保存并启动</button>
+      </div>
+    </div>
+
+    <!-- 主界面 -->
+    <template v-else>
+      <!-- 顶部筛选栏 -->
+      <header class="topbar">
+        <div class="topbar-row">
+          <input v-model="search" type="search" placeholder="🔍 搜店名/地址/推荐菜" class="search-input">
+          <button @click="showStats = true" class="icon-btn" title="统计">📊</button>
+          <button @click="showSettings = true" class="icon-btn" title="设置">⚙</button>
+        </div>
+        <div class="filter-chips">
+          <button
+            v-for="cat in categories" :key="cat.id"
+            @click="toggleCategory(cat.id)"
+            :class="['chip', { active: activeCategories.includes(cat.id) }]"
+            :style="activeCategories.includes(cat.id) ? `background:${cat.color}` : ''">
+            {{ cat.emoji }} {{ cat.name }}
+          </button>
+        </div>
+        <div v-if="activeCategories.length" class="discover-hint">
+          <span v-if="discoverLoading">🔄 高德搜索中...</span>
+          <span v-else-if="discoverResults.length">📍 附近找到 {{ discoverResults.length }} 家相关餐厅（虚线标记）· 半径 {{ discoverRadius }}km</span>
+          <span v-else>📍 当前菜系附近暂无结果，可拖地图换位置再点 chip</span>
+          <select v-model.number="discoverRadius" class="radius-select">
+            <option :value="1">1km</option>
+            <option :value="3">3km</option>
+            <option :value="5">5km</option>
+            <option :value="10">10km</option>
+          </select>
+        </div>
+        <div class="filter-row">
+          <label>评分 ≥ {{ minRating }}⭐</label>
+          <input type="range" min="0" max="5" step="0.5" v-model.number="minRating">
+          <label class="visit-toggle">
+            <select v-model="visitFilter">
+              <option value="all">全部</option>
+              <option value="visited">已访问</option>
+              <option value="unvisited">未访问</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <!-- 地图容器 -->
+      <div id="map-container"></div>
+
+      <!-- 高德搜索结果面板 -->
+      <div v-if="showPoiResults && discoverPanelList.length && !showNearby && !showForm && !activePlace && !discoverActivePoi && !calibrating"
+        class="poi-results-panel">
+        <div class="poi-results-head">
+          <div>
+            <b>高德搜索结果</b>
+            <span> {{ discoverPanelList.length }} 家 · 半径 {{ discoverRadius }}km</span>
+          </div>
+          <button @click="showPoiResults = false" class="panel-close">×</button>
+        </div>
+        <div class="poi-results-list">
+          <div v-for="p in discoverPanelList" :key="p.poiId" class="poi-result-item" @click="focusDiscoverPoi(p)">
+            <span class="poi-result-emoji">🍽</span>
+            <div class="poi-result-main">
+              <div class="poi-result-name">
+                {{ p.name }}
+                <span v-if="p.distance" class="nearby-dist">{{ p.distance.toFixed(2) }}km</span>
+              </div>
+              <div class="poi-result-meta">
+                <span v-if="p.rating" class="rating">★ {{ p.rating }}</span>
+                <span v-else>暂无评分</span>
+                <span v-if="p.cost"> · 人均 ¥{{ p.cost }}</span>
+                <span v-if="p.address"> · {{ p.address }}</span>
+              </div>
+            </div>
+            <div class="poi-result-actions">
+              <button @click.stop="addPoiAsPlace(p)" class="btn-mini btn-mini-primary">收藏</button>
+              <button @click.stop="navigateTo(p)" class="btn-mini">导航</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 浮动按钮组 -->
+      <div v-if="!calibrating" class="fab-group">
+        <button @click="startCalibrate" class="fab" title="手动校准我的位置">📌</button>
+        <button @click="locateMe" class="fab" :class="{ 'fab-warn': locationSource === 'ip' }" title="回到当前位置">📍</button>
+        <button @click="showNearby = true" class="fab fab-primary" title="附近吃什么">🧭</button>
+      </div>
+
+      <!-- 校准模式覆盖层：中心十字 + 底部确认条 -->
+      <template v-if="calibrating">
+        <div class="calibrate-crosshair">
+          <div class="crosshair-pin">📍</div>
+          <div class="crosshair-h"></div>
+          <div class="crosshair-v"></div>
+        </div>
+        <div class="calibrate-banner">
+          <div class="calibrate-tip">
+            <b>校准模式</b><br>
+            拖动地图，让中心 📍 对准你<b>实际所在位置</b>，然后点确认
+          </div>
+          <div class="calibrate-actions">
+            <button @click="cancelCalibrate" class="btn-ghost">取消</button>
+            <button @click="confirmCalibrate" class="btn-primary">✓ 设为我的位置</button>
+          </div>
+        </div>
+      </template>
+
+      <!-- 顶部提示条 -->
+      <div v-if="toast" :class="['toast', toast.type]">{{ toast.msg }}</div>
+
+      <!-- 加店/编店表单弹窗 -->
+      <div v-if="showForm" class="modal" @click.self="closeForm">
+        <div class="modal-card">
+          <h2>{{ editingPlace ? '编辑店铺' : '新增店铺' }}</h2>
+          <label>店名 *<input v-model="form.name" placeholder="必填" required></label>
+          <label>地址<input v-model="form.address" placeholder="自动填，可改"></label>
+          <label>菜系 *
+            <select v-model="form.category">
+              <option v-for="cat in categories" :key="cat.id" :value="cat.id">{{ cat.emoji }} {{ cat.name }}</option>
+            </select>
+          </label>
+          <label>人均（元）<input v-model.number="form.price" type="number" placeholder="可选"></label>
+          <label>评分: {{ form.rating }}⭐
+            <input v-model.number="form.rating" type="range" min="0" max="5" step="0.5">
+          </label>
+          <label>推荐菜（逗号分隔）<input v-model="form.dishesStr" placeholder="毛肚, 鸭血, 虾滑"></label>
+          <label>备注<textarea v-model="form.notes" rows="3" placeholder="排队/服务/环境..."></textarea></label>
+          <label class="check-row"><input type="checkbox" v-model="form.visited">已访问</label>
+          <label v-if="form.visited">最后访问<input v-model="form.lastVisit" type="date"></label>
+          <label>照片<input type="file" accept="image/*" multiple @change="onPhotoUpload"></label>
+          <div v-if="form.photos.length" class="photo-preview">
+            <div v-for="(p, i) in form.photos" :key="i" class="thumb">
+              <img :src="p">
+              <button @click="form.photos.splice(i,1)" class="thumb-del">×</button>
+            </div>
+          </div>
+          <div class="coord-hint">📍 经度 {{ form.lng.toFixed(6) }} / 纬度 {{ form.lat.toFixed(6) }}</div>
+          <div class="modal-actions">
+            <button @click="closeForm" class="btn-ghost">取消</button>
+            <button v-if="editingPlace" @click="deletePlace" class="btn-danger">删除</button>
+            <button @click="savePlace" :disabled="!form.name" class="btn-primary">保存</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 店铺信息卡 -->
+      <div v-if="activePlace" class="info-card" @click.self="activePlace = null">
+        <div class="info-card-inner">
+          <button @click="activePlace = null" class="info-close">×</button>
+          <div class="info-header">
+            <span class="info-emoji">{{ getCat(activePlace.category).emoji }}</span>
+            <div>
+              <h2>{{ activePlace.name }}</h2>
+              <div class="info-meta">
+                <span class="rating">{{ '★'.repeat(Math.round(activePlace.rating)) }}{{ '☆'.repeat(5-Math.round(activePlace.rating)) }} {{ activePlace.rating }}</span>
+                <span v-if="activePlace.price">· 人均 ¥{{ activePlace.price }}</span>
+              </div>
+            </div>
+          </div>
+          <div class="info-address">📍 {{ activePlace.address }}</div>
+          <div v-if="activePlace.recommendDishes?.length" class="info-dishes">
+            <b>推荐菜：</b>{{ activePlace.recommendDishes.join('、') }}
+          </div>
+          <div v-if="activePlace.notes" class="info-notes">{{ activePlace.notes }}</div>
+          <div v-if="activePlace.visited" class="info-visited">✓ 已访问 {{ activePlace.lastVisit ? `· ${activePlace.lastVisit}` : '' }}</div>
+          <div v-else class="info-unvisited">○ 还没去过</div>
+          <div v-if="activePlace.photos?.length" class="info-photos">
+            <img v-for="(p, i) in activePlace.photos" :key="i" :src="p" @click="zoomPhoto = p">
+          </div>
+          <div class="info-actions">
+            <button @click="navigateTo(activePlace)" class="btn-primary">🧭 导航</button>
+            <button @click="sharePlace(activePlace)" class="btn-ghost">🔗 分享</button>
+            <button @click="editPlace(activePlace)" class="btn-ghost">✏️ 编辑</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- POI 信息卡（高德发现的餐厅，未收藏） -->
+      <div v-if="discoverActivePoi" class="info-card" @click.self="discoverActivePoi = null">
+        <div class="info-card-inner">
+          <button @click="discoverActivePoi = null" class="info-close">×</button>
+          <div class="poi-badge">📍 高德 POI · 未收藏</div>
+          <div class="info-header">
+            <span class="info-emoji">🍽</span>
+            <div>
+              <h2>{{ discoverActivePoi.name }}</h2>
+              <div class="info-meta">
+                <span v-if="discoverActivePoi.rating" class="rating">{{ '★'.repeat(Math.round(discoverActivePoi.rating)) }} {{ discoverActivePoi.rating }}</span>
+                <span v-else class="hint">暂无高德评分</span>
+                <span v-if="discoverActivePoi.cost"> · 人均 ¥{{ discoverActivePoi.cost }}</span>
+                <span v-if="discoverActivePoi.distance"> · {{ discoverActivePoi.distance.toFixed(2) }}km</span>
+              </div>
+            </div>
+          </div>
+          <div class="info-address">📍 {{ discoverActivePoi.address }}</div>
+          <div v-if="discoverActivePoi.tel" class="info-tel">☎ <a :href="`tel:${discoverActivePoi.tel}`">{{ discoverActivePoi.tel }}</a></div>
+          <div v-if="discoverActivePoi.type" class="hint">{{ discoverActivePoi.type }}</div>
+          <div class="poi-rating-tip">
+            💡 大众点评/美团评分受 API 限制无法直接读取，点下方按钮跳转查看真实评分
+          </div>
+          <div class="info-actions">
+            <button @click="navigateTo(discoverActivePoi)" class="btn-primary">🧭 导航</button>
+            <a :href="dianpingUrl(discoverActivePoi.name)" target="_blank" class="btn-ghost-link">🔍 大众点评搜</a>
+            <a :href="meituanUrl(discoverActivePoi.name)" target="_blank" class="btn-ghost-link">🍔 美团搜</a>
+            <button @click="addPoiAsPlace(discoverActivePoi)" class="btn-primary">⭐ 加入我的收藏</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 照片放大查看 -->
+      <div v-if="zoomPhoto" class="photo-zoom" @click="zoomPhoto = null">
+        <img :src="zoomPhoto">
+      </div>
+
+      <!-- 附近吃什么 -->
+      <div v-if="showNearby" class="modal" @click.self="showNearby = false">
+        <div class="modal-card modal-card-large">
+          <h2>🧭 附近吃什么</h2>
+          <div class="nearby-radius">
+            <span>半径：</span>
+            <button v-for="r in [1,3,5,10]" :key="r"
+              @click="nearbyRadius=r; discoverRadius=r"
+              :class="['chip-sm', { active: nearbyRadius===r }]">{{ r }}km</button>
+            <select v-model="nearbySort">
+              <option value="distance">按距离</option>
+              <option value="rating">按评分</option>
+            </select>
+            <span v-if="!activeCategories.length" class="hint">提示：点上方菜系图标可加载高德附近真实餐厅</span>
+          </div>
+
+          <!-- 我的收藏 -->
+          <h3>⭐ 我收藏的（{{ nearbyList.length }}）</h3>
+          <div v-if="nearbyList.length === 0" class="empty-sm">附近 {{ nearbyRadius }}km 内还没有标记的店</div>
+          <div v-else class="nearby-list">
+            <div v-for="p in nearbyList" :key="p.id" @click="focusPlace(p); showNearby=false" class="nearby-item">
+              <span class="nearby-emoji">{{ getCat(p.category).emoji }}</span>
+              <div class="nearby-info">
+                <div class="nearby-name">{{ p.name }} <span class="nearby-dist">{{ p._distance.toFixed(2) }}km</span></div>
+                <div class="nearby-meta">{{ '★'.repeat(Math.round(p.rating)) }} {{ p.rating }}{{ p.price ? ` · 人均¥${p.price}` : '' }} {{ p.visited ? '· ✓去过' : '' }}</div>
+              </div>
+              <button @click.stop="navigateTo(p)" class="btn-sm">导航</button>
+            </div>
+          </div>
+
+          <!-- 高德发现 -->
+          <h3>
+            📍 高德推荐
+            <span v-if="discoverLoading" class="hint">搜索中...</span>
+            <span v-else class="hint">（{{ discoverNearbyList.length }} 家）</span>
+          </h3>
+          <div v-if="!activeCategories.length" class="empty-sm">点上方菜系图标加载附近真实餐厅</div>
+          <div v-else-if="discoverNearbyList.length === 0 && !discoverLoading" class="empty-sm">
+            附近 {{ discoverRadius }}km 内没找到对应菜系的餐厅，换个菜系或加大半径试试
+          </div>
+          <div v-else class="nearby-list">
+            <div v-for="p in discoverNearbyList" :key="p.poiId" class="nearby-item poi-nearby-item">
+              <span class="nearby-emoji">🍽</span>
+              <div class="nearby-info" @click="discoverActivePoi=p; showNearby=false">
+                <div class="nearby-name">{{ p.name }}
+                  <span v-if="p.distance" class="nearby-dist">{{ p.distance.toFixed(2) }}km</span>
+                </div>
+                <div class="nearby-meta">
+                  <span v-if="p.rating">{{ '★'.repeat(Math.round(p.rating)) }} {{ p.rating }}</span>
+                  <span v-else class="hint">无评分</span>
+                  <span v-if="p.cost"> · ¥{{ p.cost }}</span>
+                  <span v-if="p.type"> · {{ p.type.split(';')[0] }}</span>
+                </div>
+              </div>
+              <div class="poi-actions-mini">
+                <a :href="dianpingUrl(p.name)" target="_blank" class="btn-mini" title="大众点评搜">点评</a>
+                <a :href="meituanUrl(p.name)" target="_blank" class="btn-mini" title="美团搜">美团</a>
+                <button @click.stop="navigateTo(p)" class="btn-mini btn-mini-primary">导航</button>
+              </div>
+            </div>
+          </div>
+
+          <button @click="showNearby = false" class="btn-ghost">关闭</button>
+        </div>
+      </div>
+
+      <!-- 设置页 -->
+      <div v-if="showSettings" class="modal" @click.self="showSettings = false">
+        <div class="modal-card">
+          <h2>⚙ 设置</h2>
+          <details>
+            <summary>🗺 高德 Key</summary>
+            <label>Key<input v-model="amapKey" placeholder="高德 JS API Key"></label>
+            <label>jscode<input v-model="amapSecurity" placeholder="安全密钥"></label>
+            <p class="hint">改完刷新页面生效</p>
+          </details>
+          <details open>
+            <summary>☁️ GitHub 跨设备同步（可选）</summary>
+            <p class="hint">配置后，店铺数据会保存到你的 GitHub repo，手机和电脑共享同一份数据。不配置则只存浏览器本地。</p>
+            <label>仓库 owner<input v-model="ghOwner" placeholder="你的 GitHub 用户名"></label>
+            <label>仓库 name<input v-model="ghRepo" placeholder="food-map"></label>
+            <label>分支<input v-model="ghBranch" placeholder="main"></label>
+            <label>Personal Access Token
+              <input v-model="ghToken" type="password" placeholder="github_pat_xxx">
+            </label>
+            <p class="hint">
+              <a href="https://github.com/settings/personal-access-tokens/new" target="_blank">→ 申请 fine-grained token</a>，仅授权目标 repo 的 <code>Contents: Read & Write</code> 权限。
+            </p>
+            <div class="row">
+              <button @click="pullFromGitHub" class="btn-ghost">⬇ 从 GitHub 拉取</button>
+              <button @click="pushToGitHub" class="btn-primary">⬆ 推到 GitHub</button>
+            </div>
+            <p v-if="ghStatus" class="hint">{{ ghStatus }}</p>
+          </details>
+          <details>
+            <summary>📦 数据导入/导出</summary>
+            <button @click="exportJSON" class="btn-ghost">⬇ 导出全部为 JSON</button>
+            <label class="block-label">⬆ 导入 JSON<input type="file" accept=".json" @change="importJSON"></label>
+            <button @click="showImportDianping = true" class="btn-ghost">📋 从大众点评收藏导入</button>
+          </details>
+          <details>
+            <summary>🔐 访问密码（可选）</summary>
+            <p class="hint">设置密码后，每次打开网页需输入。仅在公开 repo 时建议开启。</p>
+            <label>密码<input v-model="accessPassword" type="password" placeholder="留空表示关闭"></label>
+            <button @click="saveAccessPassword" class="btn-primary">保存密码设置</button>
+          </details>
+          <details>
+            <summary>📍 位置校准</summary>
+            <p class="hint">当前位置来源：<b>{{
+              { manual: '📌 手动校准', gps: '🛰 GPS 精确', wifi: '📶 Wi-Fi', ip: '⚠️ IP 估算（不准）', '': '未定位' }[locationSource]
+            }}</b></p>
+            <p v-if="manualLocation" class="hint">已校准坐标：{{ manualLocation.lng.toFixed(6) }}, {{ manualLocation.lat.toFixed(6) }}</p>
+            <div class="row">
+              <button @click="startCalibrate(); showSettings=false" class="btn-primary">📌 重新校准</button>
+              <button v-if="manualLocation" @click="clearManualLocation()" class="btn-ghost">清除手动位置</button>
+            </div>
+          </details>
+          <details>
+            <summary>📊 数据信息</summary>
+            <p>共 {{ places.length }} 家店，已访问 {{ visitedCount }} 家。</p>
+            <p>本地存储约 {{ storageSize }} KB。</p>
+            <button @click="clearAll" class="btn-danger">⚠ 清空所有店铺（不可恢复）</button>
+          </details>
+          <button @click="showSettings = false" class="btn-ghost">关闭</button>
+        </div>
+      </div>
+
+      <!-- 大众点评导入 -->
+      <div v-if="showImportDianping" class="modal" @click.self="showImportDianping = false">
+        <div class="modal-card">
+          <h2>📋 从大众点评收藏导入</h2>
+          <p class="hint">
+            打开大众点评网页版 → 我的 → 收藏夹 → 复制网页内容（Cmd+A → Cmd+C）→ 粘贴到下面：
+          </p>
+          <textarea v-model="dianpingText" rows="8" placeholder="把大众点评收藏页的内容粘贴这里..."></textarea>
+          <button @click="parseDianping" :disabled="!dianpingText" class="btn-primary">解析</button>
+          <div v-if="dianpingParsed.length" class="dianping-preview">
+            <h3>找到 {{ dianpingParsed.length }} 家店：</h3>
+            <div v-for="(p, i) in dianpingParsed" :key="i" class="dianping-item">
+              <label><input type="checkbox" v-model="p._selected"> {{ p.name }} <span class="hint">({{ p.address }})</span></label>
+            </div>
+            <button @click="confirmImportDianping" class="btn-primary">导入选中的 ({{ dianpingParsed.filter(p=>p._selected).length }} 家)</button>
+          </div>
+          <button @click="showImportDianping = false" class="btn-ghost">关闭</button>
+        </div>
+      </div>
+
+      <!-- 统计页 -->
+      <div v-if="showStats" class="modal modal-full" @click.self="showStats = false">
+        <div class="modal-card modal-card-large">
+          <h2>📊 美食统计</h2>
+          <div class="stats-grid">
+            <div class="stat-card"><div class="stat-num">{{ places.length }}</div><div class="stat-label">收藏</div></div>
+            <div class="stat-card"><div class="stat-num">{{ visitedCount }}</div><div class="stat-label">已访问</div></div>
+            <div class="stat-card"><div class="stat-num">{{ Math.round(visitedCount/Math.max(places.length,1)*100) }}%</div><div class="stat-label">覆盖率</div></div>
+            <div class="stat-card"><div class="stat-num">{{ thisYearCount }}</div><div class="stat-label">今年新增</div></div>
+          </div>
+          <h3>菜系分布</h3>
+          <div class="cat-bars">
+            <div v-for="cat in catStats" :key="cat.id" class="cat-bar-row">
+              <span class="cat-bar-label">{{ cat.emoji }} {{ cat.name }}</span>
+              <div class="cat-bar-track">
+                <div class="cat-bar-fill" :style="`width:${cat.percent}%; background:${cat.color}`"></div>
+              </div>
+              <span class="cat-bar-count">{{ cat.count }}</span>
+            </div>
+          </div>
+          <h3>评分 Top 5</h3>
+          <ol class="top-list">
+            <li v-for="p in topRated" :key="p.id">
+              <span>{{ getCat(p.category).emoji }} {{ p.name }}</span>
+              <span class="hint">{{ p.rating }}⭐</span>
+            </li>
+          </ol>
+          <h3>未访问清单 ({{ unvisitedList.length }})</h3>
+          <ol class="unvisited-list">
+            <li v-for="p in unvisitedList" :key="p.id" @click="focusPlace(p); showStats=false">
+              {{ getCat(p.category).emoji }} {{ p.name }} <span class="hint">{{ p.address }}</span>
+            </li>
+          </ol>
+          <button @click="showStats = false" class="btn-ghost">关闭</button>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <!-- 高德 SDK 由 JS 动态加载，等用户填入 key 后再注入 -->
+  <script type="importmap">
+    { "imports": { "vue": "https://unpkg.com/vue@3.4.27/dist/vue.esm-browser.prod.js" } }
+  </script>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
